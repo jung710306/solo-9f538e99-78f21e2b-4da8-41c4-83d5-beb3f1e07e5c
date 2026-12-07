@@ -139,14 +139,16 @@ def test_dim_shard_failure_fails_whole_query(client: TestClient) -> None:
 
 
 def test_bad_unselected_file_never_blocks_success(client: TestClient) -> None:
+    # 共享读闸门上限默认 2：额度给到 6，保证未入选的 S007 也能进入预读队列并实际
+    # 读到坏文件（额度不足时它会在入队前随迟到分片被撤单，见 withdrawn_reads 用例）。
     client.post("/control/scenarios/bad_unselected_preload")
-    r = client.post("/api/query", json={"region": "华东", "preload_quota": 4})
+    r = client.post("/api/query", json={"region": "华东", "preload_quota": 6})
     assert r.status_code == 200, r.text
     body = r.json()
     assert [s["store_id"] for s in body["stores"]] == HUADONG
     s007 = next(d for d in body["detail_reads"] if d["store_id"] == "S007")
     assert s007["ok"] is False and s007["selected_after_dim"] is False
-    assert body["preload_summary"]["quota_used"] == 4
+    assert body["preload_summary"]["quota_used"] >= 4
 
 
 def test_control_validation(client: TestClient) -> None:

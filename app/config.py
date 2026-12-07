@@ -21,3 +21,7 @@ SHARD_IDS = (0, 1)
 
 API_HOST = os.getenv("API_HOST", "0.0.0.0")
 API_PORT = int(os.getenv("API_PORT", "8000"))
+
+# 进程级明细读取并发上限：同一进程内所有 /api/query 请求共享，至少为 1。
+# Docker Compose 通过环境变量 DETAIL_READ_CONCURRENCY 注入。
+DETAIL_READ_CONCURRENCY = max(1, int(os.getenv("DETAIL_READ_CONCURRENCY", "2")))

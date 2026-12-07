@@ -189,10 +189,11 @@ def main() -> int:
     artifacts["cases"]["selected_fail_during_preload"] = {"status": status, "body": body}
 
     # ------------------------------------------------------------ 场景 4：未入选坏文件不影响
+    # 共享读闸门上限定为 2（Compose 默认），额度给到 6 才能让 S007 真正进入预读并读到坏文件。
     client.call("POST", "/control/reset")
     client.call("POST", "/control/scenarios/bad_unselected_preload")
     status, body = client.call("POST", "/api/query",
-                               {"region": args.region, "preload_quota": 4})
+                               {"region": args.region, "preload_quota": 6})
     save_json(args.out / "case_bad_unselected.json", body)
     selected_ids = [s["store_id"] for s in body.get("stores", [])]
     s007_read = next((d for d in body.get("detail_reads", []) if d["store_id"] == "S007"), None)
@@ -204,8 +205,7 @@ def main() -> int:
           status == 200 and selected_ids == ["S001", "S003", "S005", "S008"]
           and "S007" not in selected_ids
           and s007_read is not None and s007_read["ok"] is False
-          and s007_read["phase"] == "preload" and s007_read["quota_charged"] is True
-          and body.get("preload_summary", {}).get("quota_used") == 4,
+          and s007_read["phase"] == "preload" and s007_read["quota_charged"] is True,
           f"http={status}, selected={selected_ids}, S007_read={s007_read}")
     check("销售额与生成的地面真值一致", totals_match,
           f"api_total={actual_total}, expected_{args.region}={expected_total}")

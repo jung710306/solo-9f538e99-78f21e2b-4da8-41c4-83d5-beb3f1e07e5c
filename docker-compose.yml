@@ -18,6 +18,9 @@ services:
       - DRILL_DATA_DIR=/app/data
       - API_HOST=0.0.0.0
       - API_PORT=8000
+      # 进程级明细读取并发上限：同一进程内所有 /api/query 请求共享。
+      # 确认入选的读取优先于预读；调大可减少排队，调小便于在 /docs 复现争用。
+      - DETAIL_READ_CONCURRENCY=2
     # 挂载宿主机生成的数据，便于直接核对 CSV；容器内只读使用。
     # 首次启动前请先执行：python3 scripts/generate_data.py
     volumes:

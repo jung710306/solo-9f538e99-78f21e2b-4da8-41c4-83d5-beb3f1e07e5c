@@ -10,7 +10,7 @@ cd "$ROOT"
 MODE="${1:-compose}"
 BASE_URL="${BASE_URL:-http://127.0.0.1:8000}"
 
-echo "==> [1/3] 生成确定性演练数据"
+echo "==> [1/4] 生成确定性演练数据"
 python3 scripts/generate_data.py
 
 wait_health() {
@@ -39,26 +39,31 @@ if [[ "$MODE" == "compose" ]]; then
     echo "未找到 docker；请安装 Docker Compose，或改用: ./scripts/run_drill.sh local" >&2
     exit 3
   fi
-  echo "==> [2/3] Docker Compose 构建并启动"
+  echo "==> [2/4] Docker Compose 构建并启动"
   docker compose up --build -d drill-api
   wait_health "$BASE_URL"
-  echo "==> [3/3] 运行演练矩阵与故障试跑"
+  echo "==> [3/4] 运行演练矩阵与故障试跑"
   python3 scripts/drill_matrix.py "$BASE_URL"
+  echo "==> [4/4] 运行共享读闸门并发自测"
+  python3 scripts/selftest_concurrency.py "$BASE_URL"
   echo
   echo "完成。Swagger 文档: $BASE_URL/docs ；产物: $ROOT/artifacts/"
   echo "查看日志: docker compose logs -f drill-api ；停止: docker compose down"
 elif [[ "$MODE" == "local" ]]; then
-  echo "==> [2/3] 本机 uvicorn 启动（后台）"
+  echo "==> [2/4] 本机 uvicorn 启动（后台）"
   python3 -c "import fastapi, uvicorn" 2>/dev/null || {
     echo "缺少依赖，请先执行: python3 -m pip install -r requirements.txt" >&2
     exit 3
   }
-  python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > artifacts/uvicorn.log 2>&1 &
+  DETAIL_READ_CONCURRENCY="${DETAIL_READ_CONCURRENCY:-2}" \
+    python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > artifacts/uvicorn.log 2>&1 &
   UVICORN_PID=$!
   trap 'kill "$UVICORN_PID" 2>/dev/null || true' EXIT
   wait_health "$BASE_URL"
-  echo "==> [3/3] 运行演练矩阵与故障试跑"
+  echo "==> [3/4] 运行演练矩阵与故障试跑"
   python3 scripts/drill_matrix.py "$BASE_URL"
+  echo "==> [4/4] 运行共享读闸门并发自测"
+  python3 scripts/selftest_concurrency.py "$BASE_URL"
 else
   echo "未知模式: $MODE（支持 compose | local）" >&2
   exit 2

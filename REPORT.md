@@ -1,243 +1,145 @@
-# 收尾报告：门店维表迟到时的销售明细预读额度演练
+# 收尾报告：多查询并发下的共享读盘闸门 × 预读等位改判演练
 
-日期：2026-12-06 ｜ 项目目录：`/workspace` ｜ 分支：`main`（改动均在工作区，未自动提交）
+日期：2026-12-07 ｜ 项目目录：`/workspace` ｜ 分支：`main`（改动均在工作区，未自动提交）
 
 ## 一、任务与交付
 
-目标：给查询平台工程师一个可本地操作的 FastAPI 演练，回答“**门店维表迟到时，提前扫多少份
-销售明细合适**”。要求：维表两片且可各自设置延迟/故障；每店一份明细；`/docs` 填地区与
-预读额度；返回入选店销售额、实际读过的明细文件、查询耗时；维表未齐可预读；未确认入选
-的文件每尝试一次扣一额度（失败也扣）；确认不入选后不再读该店；每店只汇总一次；维表分片
-或入选明细失败则整次报错；未入选坏文件不影响结果；Docker Compose 启动；试跑迟到与明细
-失败并写明功能、实测、待补。
+在既有“维表迟到 × 预读额度”演练上实现新的并发争用规则：
 
-已交付一个完整可运行的 FastAPI 服务 + 确定性数据 + 故障控制面 + 自动化演练脚本 + 测试
-+ Compose 编排。核心代码约 1500 行（含测试/脚本），应用代码在 `app/`。
+- 几笔日结查询同时跑时，预读与确认明细争抢读盘资源；**同一服务进程内的
+  `/api/query` 请求共用一个明细读取并发上限**，模拟延迟与真实读盘都占名额；
+- 名额空出时，**确认入选的读取优先**于预读；
+- 门店在**预读排队期间确认入选 → 改排确认读取（就地晋升，不重新排队）**；
+  确认排除 → **撤单**（不占名额、不扣额度）；
+- **发起预读（拿到名额）才扣本次查询额度，失败照扣**；已发起过预读的门店后来入选，
+  **沿用同一次读取**；
+- 汇总/报错规则不变，回包列出**实际发起的读取及各自排队时间**；
+- 通过 **Docker Compose 配置上限并启动服务**，在 `/docs` 自测并发争用、等位改判、
+  读失败后名额复用；交付前核对改动，说明实现、实测与待补。
 
-## 二、实际改动核对（本次新增文件）
+已交付：新增进程级读闸门 `app/limiter.py`，重写编排器接入闸门，扩展审计模型与
+控制接口，更新 Compose 配置，并新增 11 个测试与 1 个运行中服务自测脚本。
 
-| 文件 | 作用 |
+## 二、实际改动核对
+
+| 文件 | 改动 |
 |---|---|
-| `app/config.py` | 路径/端口配置，`DRILL_DATA_DIR` 可覆盖数据目录 |
-| `app/faults.py` | 运行时故障注册表：两片维表、每份明细独立 `delay_ms/fail`，明细默认扫描延迟 |
-| `app/dim.py` | 维表分片 CSV 读取 + 故障延迟/失败注入（线程池读文件） |
-| `app/sales.py` | 每店明细发现、CSV 解析与销售额汇总、明细故障注入 |
-| `app/models.py` | 请求/响应/审计/错误的 Pydantic 模型 |
-| `app/orchestrator.py` | **核心**：并发加载两片维表、额度内串行预读、确认后补读、每店单任务去重、状态机与失败传播、全链路计时与审计 |
-| `app/scenarios.py` | 6 个一键场景预设（含 `dim_late`、`bad_unselected_preload` 等） |
-| `app/main.py` | FastAPI 路由：`GET /docs`（Swagger）、`POST /api/query`、`GET /api/catalog`、`/control/*` |
-| `scripts/generate_data.py` | 确定性造数：2 片维表 + 8 店 × 2000 行明细 + `catalog.json` + `expected_totals.json` |
-| `scripts/drill_matrix.py` | 纯标准库演练：额度矩阵 + 7 项语义核对，产出 CSV/JSON/Markdown 证据 |
-| `scripts/run_drill.sh` | 一键 `compose`/`local` 模式 |
-| `tests/test_query_flow.py`、`tests/conftest.py` | 10 个端到端 pytest 用例 |
-| `Dockerfile`、`docker-compose.yml`、`.dockerignore`、`requirements.txt` | 容器化交付 |
-| `README.md`、本报告、`artifacts/` | 使用说明与实跑证据 |
+| `app/limiter.py`（新增） | 进程级 `DetailReadLimiter` 单例：票据排队、确认优先（同优先级 FIFO）、排队中晋升/撤单、占用即计数、失败/取消释放名额、观测快照 |
+| `app/orchestrator.py`（重写） | 所有明细读取先入共享闸门拿名额，再在名额上下文内“模拟延迟+真实读盘”；预读循环改为登记入队（拿名额才扣额度）；分片到达做晋升/撤单/复用；维表失败撤单+取消并归还名额；审计排队时间与改判记录 |
+| `app/models.py` | `DetailReadInfo/AttemptEvent/StoreSales` 增加 `enqueue_offset_ms/start_offset_ms/queue_wait_ms`；新增 `WithdrawnRead`、`ConcurrencyInfo`；`PreloadSummary` 增加晋升/撤单计数；两个响应体增加 `withdrawn_reads/concurrency` |
+| `app/config.py` | 新增 `DETAIL_READ_CONCURRENCY`（环境变量，默认 2，最小 1） |
+| `app/main.py` | `/health` 暴露闸门快照；新增 `GET/PUT /control/read-concurrency`；更新接口描述 |
+| `docker-compose.yml` | `drill-api` 注入 `DETAIL_READ_CONCURRENCY=2`（注释说明调小可复现争用） |
+| `tests/test_limiter.py`（新增） | 5 个闸门单测：确认优先、晋升保位、撤单不占名额、失败释放、动态调上限即时派发 |
+| `tests/test_concurrency.py`（新增） | 6 个 asyncio 端到端用例：跨请求共享上限、确认读取跨查询插队、等位晋升、等位撤单、坏文件失败后名额复用、入选失败 502 且名额无泄漏 |
+| `tests/test_query_flow.py` | 旧 10 用例适配新调度（`bad_unselected` 场景额度 4→6，使 S007 在新闸门下仍能真正读到坏文件） |
+| `scripts/selftest_concurrency.py`（新增） | 纯标准库，对运行中服务实测三类场景共 14 项检查 |
+| `scripts/drill_matrix.py` | 未入选坏文件用例额度 4→6，断言与新调度对齐 |
+| `pytest.ini`（新增）、`requirements.txt` | `asyncio_mode=auto`；补充 pytest / pytest-asyncio 锁定版本 |
+| `README.md`、本报告 | 语义、配置、自测与复现说明 |
 
 核对命令与结果：
 
-- `python3 -m compileall app scripts tests` → OK；`bash -n scripts/run_drill.sh` → OK；
-  `docker-compose.yml` 经 YAML 解析，服务 `drill-api`（8000 端口、healthcheck、
-  `./data:/app/data:ro`）与可选 `drill` 演练 profile 结构正确。
-- `python3 -m pytest tests/ -q` → **10 passed**。
-- 实际启动 `uvicorn app.main:app --host 127.0.0.1 --port 8000`（即 Dockerfile 的 CMD），
-  `GET /docs` → 200，`/openapi.json` 含全部 9 个路径，`QueryRequest` 表单字段为
-  `region`（必填）与 `preload_quota`（整数，默认 0，范围 0..100）。
+- `python3 -m compileall app scripts tests` → OK；
+- `python3 -m pytest tests/ -q` → **21 passed**（10 HTTP 端到端 + 5 闸门单测 + 6 并发编排）；
+- 实启 `uvicorn app.main:app`（即 Dockerfile 的 CMD），`GET /docs` → 200，
+  `/openapi.json` 含 10 个路径（新增 `/control/read-concurrency`）与
+  `ConcurrencyInfo/WithdrawnRead` 模型；
+- `python3 scripts/selftest_concurrency.py` → **14/14 PASS**；
+- `python3 scripts/drill_matrix.py` → **7/7 PASS**。
 
-> **环境限制（如实说明）**：本沙箱没有 `docker`/`docker compose` 二进制、没有
-> `/var/run/docker.sock`、当前用户无 sudo，且 `unshare -U` 被禁止（无法做 rootless
-> Docker）。因此 **Compose 未能在本机实际构建/启动**；作为等价验证，我用与
-> `requirements.txt` 完全相同的锁定版本（fastapi 0.115.6 / uvicorn 0.34.0 /
-> httpx 0.28.1，均已从 PyPI 安装成功）以同一 uvicorn 入口实跑了服务和全部演练。
-> 在任意装有 Docker 的机器上执行 `python3 scripts/generate_data.py && docker compose up --build`
-> 即可复现；`scripts/run_drill.sh compose` 会自动完成启动+演练。
+> **环境限制（如实说明）**：本沙箱没有 `docker`/`docker compose` 二进制与守护进程，
+> Compose 未能在本机实际构建。已用与 `requirements.txt` 相同的锁定依赖、以同一
+> uvicorn 入口实跑服务并完成全部测试与自测；`docker-compose.yml` 仅做了 YAML 结构
+> 与环境变量核对。在有 Docker 的机器上 `docker compose up --build` 即可复现。
 
-## 三、已实现功能（需求映射）
+## 三、已实现语义（需求映射）
 
-1. **FastAPI + /docs 交互**：`POST /api/query` 的 Swagger 表单只有 `region` 与
-   `preload_quota` 两个业务字段；`GET /` 重定向到 `/docs`。
-2. **维表两片、每店一份明细**：`data/dim_store_shard_0.csv`（奇数店 S001/S003/S005/S007）
-   与 `dim_store_shard_1.csv`（偶数店 S002/S004/S006/S008）；`data/sales/S00x.csv` 共 8 份。
-3. **分片独立延迟/故障**：`PUT /control/shards/0|1` 可分别设 `delay_ms`、`fail`；
-   另有 `PUT /control/details/{store_id}` 对单店明细设延迟/故障、
-   `PUT /control/default-detail-delay` 设全局扫描延迟；`POST /control/reset`、
-   `POST /control/scenarios/{name}` 一键布景；`GET /control/faults`、`GET /api/catalog`
-   可查。
-4. **维表未齐支持预读**：查询开始即并发加载两片维表并启动预读循环；预读候选来自磁盘
-   明细文件全集，状态机 `unknown → selected/rejected` 随分片到达推进。
-5. **额度规则**：每次对 `unknown` 且未发起过的门店发起读取时立即扣 1（`quota_used`），
-   失败也扣；响应含 `preload_summary{quota_limit,quota_used,preload_attempts,
-   preload_ok,preload_failed,useful_preloads,wasted_attempts,quota_remaining}`。
-6. **不入选不再读 + 每店一次**：分片应用状态与选店/扣额度在同一把锁内；`rejected`
-   店不会被预读再选中；每店只有一个读取任务和一份聚合结果，预读成功且入选则直接复用
-   （`cache_hit=true`），确认后读取不占额度。
-7. **返回内容**：每家入选店的 `store_id/store_name/sales_amount/order_count/detail_file/
-   read_phase/quota_charged/read_duration_ms/cache_hit`；顶层 `read_files` 与
-   `detail_reads` 列出**所有实际发起过读取的明细文件**（含未入选与失败）；
-   `elapsed_ms`、`dim_barrier_ms`、`preload_wall_ms` 及逐条 `attempts` 时间线。
-8. **失败语义**：分片失败或入选店读取失败 → HTTP 502 + `QueryErrorResponse`
-   （`failed_targets` + 审计）；未入选坏文件仅审计、查询成功。
-9. **容器化与一键演练**：`Dockerfile`（python:3.12-slim，构建期造数）、
-   `docker-compose.yml`（带 healthcheck、只读数据挂载、可选 `drill` profile 演练容器）、
-   `scripts/run_drill.sh`、`scripts/drill_matrix.py`。
-10. **测试与证据**：10 个 pytest 用例覆盖真值核对、额度扣减（含失败）、三类 502、
-    未入选坏文件无害、参数 422、无匹配地区空结果等；`artifacts/` 保存本轮全部原始响应。
+1. **进程级共享上限**：`detail_read_limiter` 为模块级单例，所有请求的明细读取共用；
+   上限来自 `DETAIL_READ_CONCURRENCY`，Compose 注入。`read_sales_detail` 的故障
+   `sleep` 与 `asyncio.to_thread` 真实解析都在 `limiter.slot()` 上下文内，全程占名额。
+2. **确认优先 + FIFO**：票据带优先级与全局入队序号，每次名额空出按
+   `(confirmed<preload, seq)` 排序派发；预读再多也不会越过排队中的确认读取。
+3. **等位改判**：
+   - 入选且预读在排队 → `limiter.promote()` 提优先级、保留原 seq（位置），不重新排队；
+     回包 `withdrawn_reads[].final_state=promoted_confirmed`；
+   - 排除且预读在排队 → `limiter.cancel()` 撤单，等待协程收 `CancelledError` 退出，
+     不扣额度、不写读取审计，记 `withdrawn_rejected`；
+   - 入选且预读已在途 → 直接复用该 outcome/task，每店只读一次（`cache_hit=true`）。
+4. **额度时机**：预读入队不扣费，票据**拿到名额**瞬间按当前 phase 判定扣 1；
+   排队中晋升为 confirmed 的不扣；读取失败也扣。预读循环以
+   “未撤单预读票据总数 ≤ quota”为预算，杜绝超额入队。
+5. **失败与名额复用**：未入选坏文件失败只审计、查询仍 200，名额读完即释放，后续
+   读取继续；入选店失败 → 502；维表失败 → 撤排队票据、取消在途读取并归还全部名额。
+6. **回包审计**：每次实际读取带 `enqueue_offset_ms/start_offset_ms/queue_wait_ms/
+   duration_ms`；顶层 `withdrawn_reads` 列改判，`concurrency` 给闸门
+   `max_concurrency/active/waiting/total_acquired/total_cancelled/max_active_seen`。
+7. **动态控制**：`PUT /control/read-concurrency` 可运行时调上限并立即派发排队者
+   （持久配置仍以 Compose 环境变量为准），便于在 `/docs` 切换争用强度。
 
-## 四、实测结果（2026-12-06，本机 uvicorn 实跑，证据在 `artifacts/`）
+## 四、实测结果（2026-12-07，本机 uvicorn 实跑）
 
 ### 4.1 自动化测试
 
 ```
 python3 -m pytest tests/ -q
-..........                                                         [100%]
-10 passed
+21 passed
 ```
 
-### 4.2 场景 A：维表迟到 + 额度矩阵（地区=华东）
+### 4.2 运行中服务并发自测（`scripts/selftest_concurrency.py`，14/14 PASS）
 
-布景 `dim_late`：shard0 延迟 **1500ms**（迟到片，含 S001/S003/S005 三家华东店与
-S007 华南店）、shard1 延迟 **200ms**（早到片，含入选店 S008）；每份明细注入
-**250ms** 扫描延迟（模拟大文件）；预读器串行扫描。连续跑 q=0..6（每轮独立编排，
-故障配置不变），数字来自 `artifacts/matrix_dim_late.csv`：
+- **并发争用**：上限临时设 1，同时发华东/华北/华南三个查询（共 8 次明细读取），
+  墙钟 **1044ms**（串行化特征明显），回包 `concurrency.max_active_seen=1`，
+  最大排队 **907ms**，证明所有请求的读取被同一闸门限流；
+- **等位晋升**：shard1 延迟 120ms、shard0 延迟 900ms、上限 1，S008 预读排队
+  **120ms** 后随 shard1 到达被晋升，最终读取 `phase=confirmed, quota_charged=false,
+  queue_wait_ms≈159ms`（沿用原票据，无二次读取）；
+- **等位撤单**：同场景 S002/S004/S006 排队中被确认排除，出现在 `withdrawn_reads`
+  且 `quota_charged=false`，`detail_reads/attempts` 中无这些店的读取记录；
+- **失败后名额复用**：维表迟到 700ms + S007 坏文件，S007 预读失败仍扣额度
+  （`ok=false, quota_charged=true`），闸门 `active/waiting` 归零、
+  `total_acquired` 从 30 增至 38，后续读取全部拿到名额，查询 200、销售额不变；
+- **502 不泄漏名额**：S003 入选失败 → 502 后闸门 `active=0, waiting=0`，
+  紧随的华北查询正常 200。
 
-| 额度 q | HTTP | API 耗时 ms | 维表屏障 ms | 预读循环自身 ms | 实扣额度 | 预读次数 | 有效命中 | 浪费次数 | 销售额合计 |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0 | 200 | 1774.77 | 1501.31 | 0.01 | 0 | 0 | 0 | 0 | 770936.28 |
-| 1 | 200 | 1766.84 | 1500.47 | 259.66 | 1 | 1 | 1 | 0 | 770936.28 |
-| 2 | 200 | 1758.73 | 1500.54 | 515.50 | 2 | 2 | 2 | 0 | 770936.28 |
-| **3** | 200 | **1501.30** | 1501.18 | 769.27 | **3** | 3 | **3** | **0** | 770936.28 |
-| 4 | 200 | 1500.43 | 1500.21 | 1027.56 | 4 | 4 | 3 | 1 | 770936.28 |
-| 5 | 200 | 1500.31 | 1500.08 | 1023.15 | 4（候选耗尽） | 4 | 3 | 1 | 770936.28 |
-| 6 | 200 | 1502.00 | 1501.79 | 1024.90 | 4（候选耗尽） | 4 | 3 | 1 | 770936.28 |
+### 4.3 旧演练矩阵回归（`scripts/drill_matrix.py`，7/7 PASS）
 
-q=3 完整响应的时间线（`artifacts/matrix_q03.json`）印证了调度设计：
+`dim_late` 额度矩阵 q=0..6 全部 200，经验拐点仍为 **q\*=3**（~1501ms，维表屏障
+下限）；入选失败 502、预读失败扣额度、未入选坏文件无害、分片失败 502、基线成功
+等核对全部通过；华东合计销售额仍与地面真值 **770936.28** 分毫不差。新调度下
+`attempts` 额外带出排队时间（例：S003 预读 `queue_wait_ms≈320ms`）。
 
-```
-+0.3ms   dim_shard:1 开始（200.98ms 后成功）
-+0.3ms   detail:S001 预读开始（259.18ms 成功，扣额度 1）
-+201.3ms shard1 到达 → S008（华东入选）立即发起 confirmed 读取（257.77ms，不占额度）
-+259.6ms detail:S003 预读开始（257.97ms 成功，扣额度 2）
-+517.6ms detail:S005 预读开始（257.49ms 成功，扣额度 3）
-+0.3ms   dim_shard:0 开始，1500.14ms 后到达 → S001/S003/S005 全部命中预读缓存
-总耗时 1501.30ms ≈ 迟到片屏障 1501.18ms（下限），4 家入选店销售额合计 770936.28
-```
+## 五、待补项 / 已知限制
 
-**解读（回答工程师的问题）**：q=0 时迟到片里的 3 家华东店要等 1500ms 维表齐后才
-并发读取，额外付出约一个扫描周期（~250ms，实测 1775ms）；q=1/2 只能提前覆盖部分
-迟到片目标，耗时仍 ~1760ms；**q=3 恰好把迟到片中的 3 家目标店全部提前扫完，端到端
-降到维表迟到的物理下限 ~1500ms，且 3 次额度全部有效、零浪费**；q=4 起多扫到最终
-不入选的 S007（华南坏/普通文件），耗时不再下降，纯浪费额度；q≥5 时所有未确认店都
-已发起过读取，额度用不满（`quota_used=4`）。脚本自动判定的经验拐点正是 **q\*=3**。
+1. **Compose 未在本沙箱实跑**（无 Docker 守护进程）；需在 Docker 环境补
+   `docker compose config` + build/up 冒烟，并可加一条 CI 校验。
+2. **闸门为单进程 asyncio 信号量模型**：多 uvicorn worker/多副本之间不共享上限；
+   跨进程限流需换 Redis/外部信号量，当前定位为单进程演练。
+3. **线程池容量未纳入闸门**：真实读盘走默认 `asyncio` 线程池，极端并发下线程池排队
+   与读名额是两层队列；如需精确模拟磁盘队列，应自定义受限线程池并与闸门统一。
+4. **候选排序仍按文件名**：预读先后未结合分片归属/地区概率/历史热度；华南实验已
+   表明排序显著影响有效预读率，值得优先演进。
+5. **动态调上限为内存态**：`PUT /control/read-concurrency` 重启失效，持久配置以
+   Compose 环境变量为准；控制面无鉴权，仅限本地演练。
+6. **金额用 float 求和**：当前规模与生成端同序求和核对一致；生产建议 Decimal/整数分。
+7. **压测覆盖有限**：测试以功能语义与确定性时序为主，长时间高压、票据泄漏的长稳
+   测试可再补（闸门已暴露累计计数便于断言）。
 
-### 4.3 补充实验：换地区（华南）拐点会变
-
-同一 `dim_late` 布景跑 `--region 华南`（`artifacts/matrix_region_huanan.json`）：
-
-| q | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 耗时 ms | 1761.2 | 1757.7 | 1759.8 | 1761.1 | **1501.4** | 1502.2 | 1501.4 |
-| 实扣额度 | 0 | 1 | 2 | 3 | 4 | 4 | 4 |
-| 有效命中/浪费 | 0/0 | 0/1 | 0/2 | 0/3 | 1/3 | 1/3 | 1/3 |
-
-华南入选店是 S004（早到片，确认后即读）与 S007（迟到片，文件名序中第 4 个候选）；
-串行扫描下前 3 次投机都落在 S001/S003/S005（均华东、不入选），直到 q=4 才覆盖
-S007，拐点后移到 **q=4**。这说明**不存在脱离数据分布的全局最优额度**：建议按
-「迟到分片内目标地区门店数及其在候选序中的位置 × 单文件扫描耗时 / 维表迟到时长」
-用本矩阵定期标定，或后续把候选排序/并发策略做进调度器（见待补项）。
-
-### 4.4 场景 B：明细读取失败必须整次报错
-
-- `detail_selected_fail`（维表不延迟，S003 注入 `fail`）：
-  `POST /api/query {华东, q=0}` → **HTTP 502，16.67ms**，
-  `failed_targets=['S003']`，`error="入选门店明细读取失败，整次查询报错：S003"`
-  （`artifacts/case_detail_selected_fail.json`）。
-- `selected_fail_during_preload`（shard0/1 延迟 900/80ms、明细 150ms，S003 预读
-  即失败，q=3）：→ **HTTP 502，900.51ms**，`quota_used=3`；审计中 S003 事件为
-  `phase=preload, quota_charged=true, ok=false, start_offset=157.86ms,
-  error=DetailReadError: 明细文件 S003.csv 读取失败（故障注入 fail=true）`。
-  即“**尝试打开未确认入选的明细就扣额度，失败也算**”和“入选店失败整次报错”同时成立
-  （`artifacts/case_selected_fail_during_preload.json`）。
-
-### 4.5 场景 C：未入选坏文件不影响结果
-
-`bad_unselected_preload`（shard0/1 延迟 1400/100ms、明细默认 250ms；华南店 **S007**
-在迟到片且对华东不入选，注入 `fail`；q=4）：→ **HTTP 200，1401.41ms**。
-
-- 入选门店仍为 `[S001, S003, S005, S008]`，销售额分别
-  196103.04 / 190792.81 / 197125.14 / 186915.29，合计 **770936.28**；
-- `preload_summary={quota_limit:4, quota_used:4, preload_attempts:4,
-  preload_ok:3, preload_failed:1, useful_preloads:3, wasted_attempts:1}`；
-- `detail_reads` 中 S007：`phase=preload, quota_charged=true, ok=false,
-  selected_after_dim=false`，错误被完整记录但未传播；
-- API 合计与 `data/expected_totals.json` 地面真值（生成时同序求和）**分毫不差**
-  （`artifacts/case_bad_unselected.json`）。
-
-### 4.6 场景 D：维表分片故障
-
-`shard_fail`（shard1 注入 50ms 延迟后失败）：→ **HTTP 502，50.63ms**，
-`failed_targets=['1']`，审计含 `dim_shard:1 ok=false` 与
-`维表分片 1 读取失败（故障注入 fail=true）`（`artifacts/case_shard_fail.json`）。
-
-### 4.7 基线与脚本核对
-
-- 无故障 q=3 基线：**200，32.02ms**；因本地 CSV 解析很快，预读与维表到达竞态中
-  S001 被预读并命中缓存、其余 3 店确认后读取，`quota_used=1`，去重复用正常
-  （`artifacts/case_normal_baseline.json`）。
-- `scripts/drill_matrix.py` 最新一轮内置 7 项核对 **7/7 PASS**
-  （矩阵全 200、两类入选失败 502、未入选坏文件无害、真值一致、分片失败 502、基线成功）；
-  自动报告见 `artifacts/drill_results.md`，结构化结果见 `artifacts/summary.json`。
-- **最终代码复核**：在为 `/api/query` 补登 OpenAPI 502 响应模型后重跑 `pytest` 仍
-  **10 passed**；以最终代码重启 uvicorn，`/openapi.json` 的 `/api/query` 已文档化
-  `200/422/502`（502 引用 `QueryErrorResponse`）；复跑演练脚本进程**退出码 0、7/7 PASS**
-  （输出到临时目录，未覆盖上方引用的 `artifacts/` 证据）；另补测
-  `PUT /control/shards/0 {"fail": true}` → 查询 **502 `failed_targets=['0']`**，
-  至此**两片维表的独立故障路径均已实测**；服务日志无 Traceback。
-
-## 五、给工程师的操作建议（基于本次演练）
-
-1. 在真实/镜像环境用 `docker compose up --build` 起服务，打开 `/docs`；
-2. 先用 `/control/scenarios/dim_late`（或按真实 P99 迟到时长改
-   `PUT /control/shards/0/1` 的 `delay_ms`、用 `default-detail-delay` 标定单文件扫描成本）；
-3. 在 `/api/query` 对目标地区跑 q=0..N 矩阵（或直接 `python3 scripts/drill_matrix.py`
-   改 `--quotas`/`--region`），以“耗时进入维表屏障 + 一个扫描周期内的最小 q”为拐点，
-   同时看 `wasted_attempts` 与 `quota_remaining`；
-4. 本次合成参数下华东建议 **q=3**、华南 **q=4**；上线前应以真实分片门店数、地区
-   选择性、文件大小与并发能力重标，额度建议带上限并可按迟到时长动态调整。
-
-## 六、待补项 / 已知限制
-
-1. **Compose 未在本沙箱实跑**（环境无 Docker 守护进程/root/用户命名空间）；已用
-   同锁定依赖 + 同一 uvicorn 入口完成等价实跑与全部测试。下一步在 Docker 环境执行
-   `docker compose up --build` 并补一条 CI 的 `docker compose config` + build 冒烟。
-2. **预读调度较朴素**：候选按文件名排序、预读为单串行 worker；未实现并发预读池、
-   按分片归属/地区概率/历史热度的候选排序、以及依据“剩余维表等待时间”的动态额度。
-   华南实验已显示排序会显著改变拐点，这是最值得先演进的点。
-3. **故障状态为进程内单例**：无持久化、无鉴权、多 worker/多副本不共享；定位为本地
-   演练工具，未做生产级控制面。
-4. **金额使用 float 求和**：当前数据规模与生成端同序求和已核对一致；真实系统建议
-   `Decimal` 或整数分。
-5. **未做并发压测**：未覆盖多查询并发、线程池饱和、超大明细文件；当前每查询独立
-   编排且全局无读取并发上限。
-6. **无独立前端页面**：按要求以 Swagger `/docs` 作为交互入口；可再加一个矩阵曲线/
-   审计时间线仪表盘。
-7. **工程化收尾**：未配置 ruff/mypy/CI；测试为功能语义测试，竞态路径建议增加
-   重复多次的稳定性测试与故障注入参数化测试。
-8. **数据为合成数据**：接真实平台时需适配维表/明细列名、分片键与文件发现方式
-   （当前以文件名 `store_id.csv` 约定），故障延迟参数也应换成真实 IO 埋点。
-
-## 七、复现实验的命令
+## 六、复现实验的命令
 
 ```bash
 # 方式一：Docker Compose（在有 Docker 的环境）
 python3 scripts/generate_data.py
-docker compose up --build -d drill-api
-python3 scripts/drill_matrix.py http://localhost:8000          # 宿主机跑矩阵
-# 或：docker compose --profile drill run --rm drill
+docker compose up --build -d drill-api          # 上限由 DETAIL_READ_CONCURRENCY 配置
+python3 scripts/selftest_concurrency.py http://localhost:8000
+python3 scripts/drill_matrix.py http://localhost:8000
+# 浏览器打开 http://localhost:8000/docs
 
 # 方式二：本机（本次报告即由此方式实测）
 python3 -m pip install -r requirements.txt
 python3 scripts/generate_data.py
 python3 -m pytest tests/ -q
-python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 &
+DETAIL_READ_CONCURRENCY=2 python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 &
+python3 scripts/selftest_concurrency.py http://127.0.0.1:8000
 python3 scripts/drill_matrix.py http://127.0.0.1:8000
-# 浏览器打开 http://localhost:8000/docs ，POST /api/query 填 华东 / 3
 ```

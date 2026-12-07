@@ -17,14 +17,16 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from . import dim as dim_mod
 from . import sales as sales_mod
-from .config import API_HOST, API_PORT, DATA_DIR, DIM_SHARDS
+from .config import API_HOST, API_PORT, DATA_DIR, DETAIL_READ_CONCURRENCY, DIM_SHARDS
 from .faults import fault_registry
+from .limiter import detail_read_limiter
 from .models import (
     DefaultDetailDelayUpdate,
     DetailFaultUpdate,
     QueryErrorResponse,
     QueryRequest,
     QueryResponse,
+    ReadConcurrencyUpdate,
     ShardFaultUpdate,
 )
 from .orchestrator import QueryFailed, QueryOrchestrator
@@ -35,9 +37,14 @@ app = FastAPI(
     version="1.0.0",
     description=(
         "门店维表拆成两片、每店一份销售明细。在 **POST /api/query** 填写地区与预读额度：\n\n"
-        "- 维表未齐时，预读循环按额度尝试打开尚未确认入选的明细，发起一次扣 1 额度，失败也扣；\n"
-        "- 维表确认不入选的门店不再发起读取；每店只读取/汇总一次；\n"
+        "- 同一进程内所有请求共用一个明细读取并发上限（环境变量 "
+        "`DETAIL_READ_CONCURRENCY`，Compose 配置）；模拟延迟与真实读盘都占名额；\n"
+        "- 名额空出时确认入选的读取优先于预读，同优先级 FIFO；预读排队期间入选则"
+        "就地改判确认（不重新排队），确认排除则撤单（不扣额度、不发读取）；\n"
+        "- 预读拿到名额才扣 1 额度，读取失败也扣；已发起过预读的门店后来入选，沿用同一次读取；\n"
         "- 任一分片或入选明细失败 -> 整次查询 502；未入选坏文件不影响结果。\n\n"
+        "回包 `detail_reads`/`attempts` 列出实际发起的读取及各自排队时间，"
+        "`withdrawn_reads` 列出等位期间的改判/撤单，`concurrency` 给出闸门观测快照。\n\n"
         "可用 `/control/*` 独立设置两片维表或任一明细的延迟/故障，或直接套用场景预设。"
     ),
 )
@@ -55,6 +62,8 @@ async def health() -> dict[str, object]:
         "data_dir": str(DATA_DIR),
         "dim_shards": {str(i): str(p) for i, p in DIM_SHARDS.items()},
         "detail_store_ids": sales_mod.list_detail_store_ids(),
+        "detail_read_limiter": detail_read_limiter.snapshot(),
+        "detail_read_concurrency_env": DETAIL_READ_CONCURRENCY,
     }
 
 
@@ -142,6 +151,21 @@ async def update_default_detail_delay(body: DefaultDetailDelayUpdate) -> dict[st
     fault_registry.set_default_detail_delay(body.delay_ms)
     return {"default_detail_delay_ms": body.delay_ms,
             "faults": fault_registry.snapshot(sales_mod.list_detail_store_ids())}
+
+
+@app.get("/control/read-concurrency", tags=["故障注入"],
+         summary="查看进程共享的明细读取并发上限与排队观测")
+async def get_read_concurrency() -> dict[str, object]:
+    return {"detail_read_limiter": detail_read_limiter.snapshot(),
+            "configured_by_env": DETAIL_READ_CONCURRENCY}
+
+
+@app.put("/control/read-concurrency", tags=["故障注入"],
+         summary="运行时调整明细读取并发上限（持久配置仍走 Compose 环境变量）")
+async def update_read_concurrency(body: ReadConcurrencyUpdate) -> dict[str, object]:
+    await detail_read_limiter.set_max_concurrency(body.max_concurrency)
+    return {"detail_read_limiter": detail_read_limiter.snapshot(),
+            "configured_by_env": DETAIL_READ_CONCURRENCY}
 
 
 @app.post("/control/reset", tags=["故障注入"], summary="清空全部延迟与故障配置")
